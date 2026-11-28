@@ -1,0 +1,33 @@
+[package]
+name = "wafkit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "A reqwest-style scraping client with reusable WAF clearance sessions"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+encoding_rs = "0.8"
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+httpdate = "1"
+native-tls = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "cookies", "json", "charset", "stream", "gzip", "brotli", "deflate", "zstd"] }
+scrypt = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "process", "net", "io-util"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+url = "2"
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = "0.23"
+sha1 = "0.10"
+tokio-rustls = "0.26"
