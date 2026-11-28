@@ -257,10 +257,7 @@ impl ClientBuilder {
             .challenge_origin
             .and_then(plain_origin)
             .map_err(|_| failure(ErrorKind::Configuration, "challenge_origin"))?;
-        let tls_connector = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(self.danger_accept_invalid_certs)
-            .build()
-            .map_err(|_| failure(ErrorKind::Configuration, "tls"))?;
+        let tls_config = crate::config::tls_config(self.danger_accept_invalid_certs);
         let settings = Arc::new(Settings {
             challenge_origin,
             aws_challenge_origins: self.aws_challenge_origins,
@@ -272,7 +269,7 @@ impl ClientBuilder {
             max_cycles: self.max_cycles,
             max_redirects: self.max_redirects,
             danger_accept_invalid_certs: self.danger_accept_invalid_certs,
-            tls_connector,
+            tls_config,
         });
         let cookies = self
             .cookies

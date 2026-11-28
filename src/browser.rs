@@ -87,6 +87,12 @@ pub(crate) struct BrowserCookie {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct BrowserClearance {
+    pub cookies: Vec<BrowserCookie>,
+    pub user_agent: String,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct BrowserResponse {
     pub status: StatusCode,
     pub headers: Vec<(String, String)>,
@@ -183,18 +189,30 @@ impl Browser {
         &self,
         origin: &str,
         target: impl AsRef<str>,
-    ) -> Result<Vec<BrowserCookie>> {
+    ) -> Result<BrowserClearance> {
         let origin = normalize_origin(origin)?;
         let target = scoped_url(&origin, target.as_ref())?;
         let timeout = self.inner.config.timeout;
+        let mut guard = tokio::time::timeout(timeout, self.inner.connection.lock())
+            .await
+            .map_err(|_| failure(ErrorKind::Timeout, "browser.queue"))?;
 
         tokio::time::timeout(timeout, async {
-            let mut guard = self.inner.connection.lock().await;
             let connection = ensure_connection(&mut guard, &self.inner.config).await?;
             let tab = connection.tab(&origin).await?;
-            connection
+            let cookies = connection
                 .navigate_and_wait(&tab, &origin, target.as_str())
-                .await
+                .await?;
+            let user_agent = connection
+                .evaluate::<String>(&tab, "navigator.userAgent".to_owned())
+                .await?;
+            if user_agent.is_empty() || user_agent.len() > 512 {
+                return Err(failure(ErrorKind::ProtocolError, "browser.user_agent"));
+            }
+            Ok(BrowserClearance {
+                cookies,
+                user_agent,
+            })
         })
         .await
         .map_err(|_| failure(ErrorKind::Timeout, "browser.solve"))?
@@ -204,13 +222,13 @@ impl Browser {
         let origin = normalize_origin(origin)?;
         validate_request(&origin, request)?;
         let timeout = self.inner.config.timeout;
+        let mut guard = tokio::time::timeout(timeout, self.inner.connection.lock())
+            .await
+            .map_err(|_| failure(ErrorKind::Timeout, "browser.queue"))?;
 
         tokio::time::timeout(timeout, async {
-            let mut guard = self.inner.connection.lock().await;
             let connection = ensure_connection(&mut guard, &self.inner.config).await?;
             let tab = connection.tab(&origin).await?;
-            let root = format!("{origin}/");
-            connection.navigate_and_wait(&tab, &origin, &root).await?;
             let result = connection.browser_fetch(&tab, request).await;
             if result.as_ref().err().is_some_and(|error| {
                 error.kind == ErrorKind::ChallengeActive
@@ -243,9 +261,11 @@ impl Browser {
             ));
         }
         let timeout = self.inner.config.timeout;
+        let mut guard = tokio::time::timeout(timeout, self.inner.connection.lock())
+            .await
+            .map_err(|_| failure(ErrorKind::Timeout, "browser.queue"))?;
 
         tokio::time::timeout(timeout, async {
-            let mut guard = self.inner.connection.lock().await;
             let connection = ensure_connection(&mut guard, &self.inner.config).await?;
             let tab = connection.tab(&origin).await?;
             connection.document_fetch(&tab, &origin, request).await

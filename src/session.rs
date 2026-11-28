@@ -1,22 +1,25 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use reqwest::{
     header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, COOKIE, HOST, LOCATION, USER_AGENT},
     Method, StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 
 use crate::{
     aws,
-    browser::{Browser, BrowserCookie, BrowserResponse},
+    browser::{Browser, BrowserClearance, BrowserCookie, BrowserResponse},
     config::Settings,
     cookies::SharedCookies,
     ddosguard,
     detector::{detect_response, Detection, Family},
     error::{failure, status_failure, ErrorKind},
     profile,
-    response::{read_bounded, read_prefix, Response},
+    response::{read_bounded, read_prefix, Response, ResponseTransport},
     Result,
 };
 
@@ -27,7 +30,10 @@ pub(crate) struct Session {
     settings: Arc<Settings>,
     cookies: SharedCookies,
     http: reqwest::Client,
+    emulated: wreq::Client,
+    emulate_replay: AtomicBool,
     browser: Option<Browser>,
+    user_agent: Mutex<HeaderValue>,
     gate: Arc<Mutex<()>>,
 }
 
@@ -42,12 +48,16 @@ impl Session {
             return Err(failure(ErrorKind::Configuration, "challenge_origin"));
         }
         let http = settings.http_client(Some(Arc::new(cookies.clone())))?;
+        let emulated = settings.emulated_client()?;
         Ok(Self {
             origin,
             settings,
             cookies,
             http,
+            emulated,
+            emulate_replay: AtomicBool::new(false),
             browser,
+            user_agent: Mutex::new(HeaderValue::from_static(profile::USER_AGENT)),
             gate: Arc::new(Mutex::new(())),
         })
     }
@@ -56,16 +66,15 @@ impl Session {
         validate_request(&request, &self.origin)?;
         let replayable =
             matches!(request.method(), &Method::GET | &Method::HEAD) && request.body().is_none();
-        let permit = Arc::clone(&self.gate).lock_owned().await;
-        self.execute_locked(request, replayable, permit).await
+        self.execute_locked(request, replayable).await
     }
 
     async fn execute_locked(
         &self,
         request: reqwest::Request,
         replayable: bool,
-        permit: OwnedMutexGuard<()>,
     ) -> Result<Response> {
+        let mut permit = None;
         let mut original = Some(request);
         let mut target = original.as_ref().expect("initial request").url().clone();
         let mut redirects = 0usize;
@@ -85,8 +94,9 @@ impl Session {
                     .ok_or_else(|| failure(ErrorKind::ReplayForbidden, "challenge"))?
             };
             *attempt.url_mut() = target.clone();
-            prepare_application_headers(attempt.headers_mut());
-            let mut response = self.send_application(attempt).await?;
+            let user_agent = self.user_agent.lock().await.clone();
+            prepare_application_headers(attempt.headers_mut(), &user_agent);
+            let (mut response, transport, response_url) = self.send_application(attempt).await?;
             let status = response.status();
             let prefix = read_prefix(&mut response, SNIFF_LIMIT).await?;
             let detections = detect_response(status, response.headers(), &prefix);
@@ -108,12 +118,21 @@ impl Session {
                             continue;
                         }
                         Err(error) if error.kind == ErrorKind::ScopeViolation => {
-                            return Ok(Response::new(response, prefix, Some(permit)));
+                            return Ok(Response::new_with_url(
+                                response,
+                                response_url,
+                                prefix,
+                                permit.take(),
+                            )
+                            .with_transport(transport));
                         }
                         Err(error) => return Err(error),
                     }
                 }
-                return Ok(Response::new(response, prefix, Some(permit)));
+                return Ok(
+                    Response::new_with_url(response, response_url, prefix, permit.take())
+                        .with_transport(transport),
+                );
             }
 
             if !replayable {
@@ -122,6 +141,13 @@ impl Session {
                     "challenge",
                     status,
                 ));
+            }
+
+            if permit.is_none() {
+                drop(response);
+                permit = Some(Arc::clone(&self.gate).lock_owned().await);
+                // Another request may have installed clearance while we waited.
+                continue;
             }
 
             let is_ddgs = has_family(&detections, Family::DdosGuard);
@@ -143,8 +169,9 @@ impl Session {
                             ) =>
                     {
                         let browser = self.browser.as_ref().expect("checked in guard");
-                        let cookies = browser.solve(self.origin.as_str(), target.as_str()).await?;
-                        self.install_browser_cookies(cookies)?;
+                        let clearance =
+                            browser.solve(self.origin.as_str(), target.as_str()).await?;
+                        self.install_browser_clearance(clearance).await?;
                         browser_solved = true;
                         continue;
                     }
@@ -194,7 +221,7 @@ impl Session {
                         fetched_status,
                         headers,
                         body,
-                        Some(permit),
+                        permit.take(),
                     ));
                 }
                 let request = original
@@ -213,7 +240,7 @@ impl Session {
                             document_status,
                             headers,
                             body,
-                            Some(permit),
+                            permit.take(),
                         ));
                     }
                 }
@@ -225,20 +252,63 @@ impl Session {
             }
 
             drop(response);
-            let cookies = browser.solve(self.origin.as_str(), target.as_str()).await?;
-            self.install_browser_cookies(cookies)?;
+            let clearance = browser.solve(self.origin.as_str(), target.as_str()).await?;
+            self.install_browser_clearance(clearance).await?;
             browser_solved = true;
         }
     }
 
-    async fn send_application(&self, request: reqwest::Request) -> Result<reqwest::Response> {
+    async fn send_application(
+        &self,
+        request: reqwest::Request,
+    ) -> Result<(reqwest::Response, ResponseTransport, Url)> {
+        if self.emulate_replay.load(Ordering::Relaxed) && request.body().is_none() {
+            return self.send_emulated(request).await;
+        }
         match tokio::time::timeout(self.settings.request_timeout, self.http.execute(request)).await
         {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(response)) => {
+                let url = response.url().clone();
+                Ok((response, ResponseTransport::Reqwest, url))
+            }
             Ok(Err(error)) if error.is_timeout() => Err(failure(ErrorKind::Timeout, "transport")),
             Ok(Err(_)) => Err(failure(ErrorKind::NetworkError, "transport")),
             Err(_) => Err(failure(ErrorKind::Timeout, "transport")),
         }
+    }
+
+    async fn send_emulated(
+        &self,
+        request: reqwest::Request,
+    ) -> Result<(reqwest::Response, ResponseTransport, Url)> {
+        let url = request.url().clone();
+        let method = request.method().clone();
+        let mut headers = request.headers().clone();
+        if !headers.contains_key(COOKIE) {
+            if let Some(cookie) = self.cookies.header(&url) {
+                headers.insert(COOKIE, cookie);
+            }
+        }
+        let operation = self
+            .emulated
+            .request(method, url.as_str())
+            .headers(headers)
+            .send();
+        let response = match tokio::time::timeout(self.settings.request_timeout, operation).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => return Err(failure(ErrorKind::NetworkError, "emulated_transport")),
+            Err(_) => return Err(failure(ErrorKind::Timeout, "emulated_transport")),
+        };
+        let status = response.status();
+        let headers = response.headers().clone();
+        let version = response.version();
+        self.cookies.store_response(&headers, &url);
+        let mut raw = http::Response::new(reqwest::Body::wrap_stream(response.bytes_stream()));
+        *raw.status_mut() = status;
+        *raw.headers_mut() = headers;
+        *raw.version_mut() = version;
+        let response = reqwest::Response::from(raw);
+        Ok((response, ResponseTransport::ChromeEmulation, url))
     }
 
     async fn solve_aws(&self, target: &Url, body: &[u8]) -> Result<()> {
@@ -328,6 +398,15 @@ impl Session {
             .map_err(|_| failure(ErrorKind::ProtocolError, "response_json"))
     }
 
+    async fn install_browser_clearance(&self, clearance: BrowserClearance) -> Result<()> {
+        let user_agent = HeaderValue::from_str(&clearance.user_agent)
+            .map_err(|_| failure(ErrorKind::ProtocolError, "browser_user_agent"))?;
+        *self.user_agent.lock().await = user_agent;
+        self.install_browser_cookies(clearance.cookies)?;
+        self.emulate_replay.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn install_browser_cookies(&self, cookies: Vec<BrowserCookie>) -> Result<()> {
         for cookie in cookies {
             let mut value = format!("{}={}; Path={}", cookie.name, cookie.value, cookie.path);
@@ -376,7 +455,7 @@ fn has_family(detections: &[Detection], family: Family) -> bool {
         .any(|detection| detection.family == family)
 }
 
-fn prepare_application_headers(headers: &mut HeaderMap) {
+fn prepare_application_headers(headers: &mut HeaderMap, user_agent: &HeaderValue) {
     for name in [
         "host",
         "connection",
@@ -390,8 +469,11 @@ fn prepare_application_headers(headers: &mut HeaderMap) {
     ] {
         headers.remove(name);
     }
-    if !headers.contains_key(USER_AGENT) {
-        headers.insert(USER_AGENT, HeaderValue::from_static(profile::USER_AGENT));
+    let managed_identity = headers
+        .get(USER_AGENT)
+        .is_some_and(|value| value == HeaderValue::from_static(profile::USER_AGENT));
+    if !headers.contains_key(USER_AGENT) || managed_identity {
+        headers.insert(USER_AGENT, user_agent.clone());
     }
     if !headers.contains_key(ACCEPT_LANGUAGE) {
         headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
@@ -487,6 +569,15 @@ fn wants_document(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_identity_replaces_the_native_default() {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(profile::USER_AGENT));
+        let browser_agent = HeaderValue::from_static("Chrome/156");
+        prepare_application_headers(&mut headers, &browser_agent);
+        assert_eq!(headers.get(USER_AGENT), Some(&browser_agent));
+    }
 
     #[test]
     fn redirects_stay_on_exact_origin() {

@@ -44,8 +44,14 @@ async fn main() -> Result<()> {
 - `ClientBuilder::browser` enables generic browser clearance. Without it, a
   challenge requiring Chrome returns `ErrorKind::BrowserRequired` instead of
   silently starting a process.
+- `Response::transport` reports `Reqwest`, `ChromeEmulation`, or `Browser`, so
+  callers can verify that cleared downloads do not silently stay on Chrome.
 
-The fast path always uses `reqwest`. Only bodyless `GET`/`HEAD` requests are
+The fast path uses `reqwest` and permits concurrent requests per origin. After
+browser clearance, fingerprint-bound origins replay through a Chrome TLS/HTTP2
+emulation transport with the captured browser identity and shared cookies.
+Challenge solving is serialized per origin; waiting requests re-check clearance
+before starting another solve. Only bodyless `GET`/`HEAD` requests are
 replayed after a challenge. Redirects are bounded and same-origin. Browser
 fetch is used only when a cleared request still shows an active challenge; it
 is capped at 64 MiB. Queue-it responses are returned rather than bypassed.
@@ -84,13 +90,20 @@ The native profiles are experimental and tied to specific observed provider
 revisions. Browser clearance supports the detected Cloudflare,
 Akamai, Imperva, DataDome, PerimeterX, Kasada, Alibaba, DDoS-Guard, and Turnstile
 families, but interactive challenges require a human and no success is claimed
-for every deployment. Browser cookies may be bound to the egress IP and TLS
-fingerprint; a failed replay therefore falls back to the browser rather than
-being presented as cleared.
+for every deployment. Browser clearance captures the actual browser User-Agent
+along with its cookies so replay does not mix browser identities. Cookies may be
+bound to that User-Agent, egress IP, and TLS fingerprint; a failed replay therefore
+falls back to the browser rather than being presented as cleared.
 
 This crate does not execute downloaded challenge JavaScript in its native
 solvers. Chrome is the only JavaScript execution path. The native DDoS-Guard
 transport is direct-only. No proxy rotation is performed.
+
+## Build requirements
+
+Rust 1.98 or newer is required. The emulation transport uses BoringSSL and
+requires CMake, Clang/libclang, and a C/C++ toolchain. Native HTTP and WebSocket
+transports use rustls, so OpenSSL and BoringSSL are not mixed in one binary.
 
 ## Checks
 

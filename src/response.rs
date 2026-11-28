@@ -11,11 +11,19 @@ use crate::{
     Result,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseTransport {
+    Reqwest,
+    ChromeEmulation,
+    Browser,
+}
+
 pub struct Response {
     inner: reqwest::Response,
     url: Url,
     prefix: Bytes,
     position: usize,
+    transport: ResponseTransport,
     _permit: Option<OwnedMutexGuard<()>>,
 }
 
@@ -26,11 +34,21 @@ impl Response {
         permit: Option<OwnedMutexGuard<()>>,
     ) -> Self {
         let url = inner.url().clone();
+        Self::new_with_url(inner, url, prefix, permit)
+    }
+
+    pub(crate) fn new_with_url(
+        inner: reqwest::Response,
+        url: Url,
+        prefix: Bytes,
+        permit: Option<OwnedMutexGuard<()>>,
+    ) -> Self {
         Self {
             inner,
             url,
             prefix,
             position: 0,
+            transport: ResponseTransport::Reqwest,
             _permit: permit,
         }
     }
@@ -50,8 +68,18 @@ impl Response {
             url,
             prefix: Bytes::new(),
             position: 0,
+            transport: ResponseTransport::Browser,
             _permit: permit,
         }
+    }
+
+    pub fn transport(&self) -> ResponseTransport {
+        self.transport
+    }
+
+    pub(crate) fn with_transport(mut self, transport: ResponseTransport) -> Self {
+        self.transport = transport;
+        self
     }
 
     pub fn status(&self) -> StatusCode {

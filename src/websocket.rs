@@ -1,7 +1,6 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use native_tls::TlsConnector;
 use reqwest::{
     header::{
         HeaderValue, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CACHE_CONTROL, COOKIE, ORIGIN, PRAGMA,
@@ -9,6 +8,7 @@ use reqwest::{
     },
     Url,
 };
+use rustls::ClientConfig;
 use serde::Deserialize;
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -40,7 +40,7 @@ struct Probe {
 pub(crate) async fn solve(
     endpoint: Url,
     cookies: SharedCookies,
-    tls: TlsConnector,
+    tls: Arc<ClientConfig>,
     budget: Duration,
 ) -> Result<()> {
     match timeout(budget, solve_inner(endpoint, cookies, tls)).await {
@@ -49,7 +49,7 @@ pub(crate) async fn solve(
     }
 }
 
-async fn solve_inner(endpoint: Url, cookies: SharedCookies, tls: TlsConnector) -> Result<()> {
+async fn solve_inner(endpoint: Url, cookies: SharedCookies, tls: Arc<ClientConfig>) -> Result<()> {
     let mut request = endpoint
         .as_str()
         .into_client_request()
@@ -79,14 +79,10 @@ async fn solve_inner(endpoint: Url, cookies: SharedCookies, tls: TlsConnector) -
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(MAX_MESSAGE_BYTES);
     config.max_frame_size = Some(MAX_MESSAGE_BYTES);
-    let (mut socket, response) = connect_async_tls_with_config(
-        request,
-        Some(config),
-        false,
-        Some(Connector::NativeTls(tls)),
-    )
-    .await
-    .map_err(|_| failure(ErrorKind::NetworkError, "websocket_handshake"))?;
+    let (mut socket, response) =
+        connect_async_tls_with_config(request, Some(config), false, Some(Connector::Rustls(tls)))
+            .await
+            .map_err(|_| failure(ErrorKind::NetworkError, "websocket_handshake"))?;
     let mut set_cookies = response.headers().get_all(SET_COOKIE).iter();
     cookies.set_cookies(&mut set_cookies, &https_url);
 

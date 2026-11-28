@@ -45,6 +45,7 @@ struct Env {
 
 impl Env {
     async fn new(probes: &str) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let state = Arc::new(State {
             cleared: Arc::new(AtomicBool::new(false)),
             seen_mark: AtomicBool::new(false),

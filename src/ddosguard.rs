@@ -80,7 +80,7 @@ async fn solve_inner(
     websocket::solve(
         websocket_url,
         cookies,
-        settings.tls_connector.clone(),
+        settings.tls_config.clone(),
         settings.solve_timeout,
     )
     .await

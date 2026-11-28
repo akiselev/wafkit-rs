@@ -1,6 +1,10 @@
 use std::{fmt, sync::Arc};
 
-use reqwest::{cookie::CookieStore, header::HeaderValue, Url};
+use reqwest::{
+    cookie::CookieStore,
+    header::{HeaderMap, HeaderValue, SET_COOKIE},
+    Url,
+};
 
 #[derive(Clone)]
 pub(crate) struct SharedCookies(Arc<dyn CookieStore>);
@@ -15,6 +19,11 @@ impl SharedCookies {
 
     pub fn header(&self, url: &Url) -> Option<HeaderValue> {
         self.0.cookies(url)
+    }
+
+    pub fn store_response(&self, headers: &HeaderMap, url: &Url) {
+        let mut values = headers.get_all(SET_COOKIE).iter();
+        self.0.set_cookies(&mut values, url);
     }
 }
 
