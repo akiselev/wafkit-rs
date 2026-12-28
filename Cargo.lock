@@ -2053,9 +2053,20 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "url",
+ "wafkit-detector",
  "webpki-roots 1.0.12",
  "wreq",
  "wreq-util",
+]
+
+[[package]]
+name = "wafkit-detector"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
