@@ -99,6 +99,38 @@ This crate does not execute downloaded challenge JavaScript in its native
 solvers. Chrome is the only JavaScript execution path. The native DDoS-Guard
 transport is direct-only. No proxy rotation is performed.
 
+## Passive detector for crawlers
+
+The same response classifier is available as the lightweight
+`wafkit-detector` package in `detector/`. It has no network client, browser,
+clearance, native solver, or TLS/emulation dependencies. Use the package by
+itself when a crawler should identify and stop at an interstitial rather than
+attempt to clear it.
+
+```rust
+use wafkit_detector::detect_response;
+
+fn blocked(status: http::StatusCode, headers: &http::HeaderMap, body: &[u8]) -> bool {
+    detect_response(status, headers, body)
+        .iter()
+        .any(|signal| signal.requires_stop())
+}
+```
+
+Pass a bounded response body and retain existing host pacing, backoff,
+robots checks and status handling. A challenge, block, soft block or queue
+must not become an authoritative empty result. A WAF presence-only signal
+does not itself mean a page is blocked; no detection does not prove success.
+Always validate the resource shape and identity before updating a corpus.
+The full client still reexports the original detection API unchanged;
+`is_active()` retains its historical meaning (excluding queues).
+
+Test the detector without building the full client:
+
+```sh
+cargo test --manifest-path detector/Cargo.toml
+```
+
 ## Build requirements
 
 Rust 1.98 or newer is required. The emulation transport uses BoringSSL and
